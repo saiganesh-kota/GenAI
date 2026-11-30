@@ -1,0 +1,17 @@
+PROCUREPRICE AI - START HERE
+
+1) RUN IT ON YOUR WINDOWS PC
+   - Install and start Docker Desktop.
+   - Double-click START-WINDOWS.bat. It asks for your keys, builds everything,
+     and opens http://localhost:8000 in your browser.
+   - STOP-WINDOWS.bat shuts everything down.
+
+2) PUT THE WEB PAGE ON AWS AMPLIFY (optional)
+   - In the Amplify console choose "Deploy without Git" and upload:
+       amplify\procureprice-amplify-site.zip
+   - Copy your Amplify address, add it to CORS_ORIGINS in .env, restart.
+     (Exact steps are in README.md.) The backend keeps running on your PC or a server.
+
+3) README.md has the deployment checklist, security notes and troubleshooting.
+
+Never share your .env file or paste your keys into chats.

@@ -1,0 +1,14 @@
+.env
+neo4j-data
+__pycache__
+*.pyc
+fake_memento.json
+.git
+.venv
+amplify
+START-HERE.txt
+infra
+.env.*
+openai-migration-backup
+build-log.txt
+migrate_openai.py

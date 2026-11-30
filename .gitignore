@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+infra/cdk.out/
+infra/.cdk.staging/
+fake_memento.json
+neo4j-data/
+build-log.txt
+openai-migration-backup/
+migrate_openai.py
