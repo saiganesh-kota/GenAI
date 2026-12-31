@@ -1,6 +1,6 @@
-# ProcurePrice AI
+# ProcurePrice AI — a GenAI procurement assistant
 
-ProcurePrice AI monitors supplier prices, keeps a history of price observations and negotiated benchmarks, and turns that history into procurement insights.
+ProcurePrice AI is a GenAI project: an OpenAI tool-calling chat agent and AI negotiation briefs, grounded in a Memento MCP + Neo4j knowledge graph of supplier prices. It monitors supplier prices, keeps a history of price observations and negotiated benchmarks, and turns that history into procurement insights.
 
 ## Architecture
 
@@ -90,7 +90,16 @@ docker compose -f docker-compose.prod.yml up -d --build
 
 Caddy obtains and renews the HTTPS certificate. Only ports 80 and 443 are published; the app and Neo4j are not directly exposed. Back up the `neo4j-data` volume regularly.
 
-To host only the frontend on AWS Amplify, upload the static site archive under `amplify/`, then configure `CORS_ORIGINS` on the backend with the Amplify origin. The backend must still be reachable over HTTPS.
+To host only the frontend separately, serve the `static/` folder from any static host and configure `CORS_ORIGINS` on the backend with that origin. The backend must still be reachable over HTTPS.
+
+## Security
+
+- **Secrets stay server-side:** `OPENAI_API_KEY` and `FIRECRAWL_API_KEY` are read from the server environment (`.env`, gitignored; `.env.example` has empty placeholders only). No API key is sent to or stored in the frontend.
+- **Login / access control:** set `APP_USERNAME` + a strong `APP_PASSWORD` before exposing the app publicly — then every page and API route (items, scans, chat, settings, export) requires HTTP Basic login; only `/healthz` stays open. Without `APP_PASSWORD` there is no login, and the local Docker Compose binds to `127.0.0.1` only. This is a single-user app (no per-user records), so there are no per-object permissions to bypass; unknown item names return 404.
+- **Passwords:** there is no user database and no stored password to hash — the login password lives only in the server environment and is compared with `secrets.compare_digest`. Wrong-password attempts are slowed and locked out per address.
+- **Server-side validation:** every endpoint validates types, lengths and ranges with Pydantic. Scan/discover URLs must be public http(s) addresses — private, loopback, link-local (including cloud metadata) and credential-bearing URLs are rejected, so the scraper cannot be pointed at internal services.
+- **Rate limiting:** in-memory limits per client address, tighter (30/min) on the paid-API endpoints (chat, scan, discover, briefs) than on the rest of the API (300/min).
+- **Injection:** the app builds no SQL and no Cypher strings. Neo4j is reached only through Memento MCP tools with structured arguments, so user input is never concatenated into a query.
 
 ## Tests
 
@@ -117,5 +126,4 @@ tests/                    Local application tests
 Dockerfile                Container image for the app and Memento MCP
 docker-compose.yml        Local app and Neo4j services
 docker-compose.prod.yml   HTTPS production stack using Caddy
-infra/                    AWS CDK scaffold; no AWS resources are defined yet
 ```
