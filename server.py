@@ -1,5 +1,5 @@
 """ProcurePrice AI web server (FastAPI). Run: uvicorn server:app --reload"""
-import asyncio, base64, csv, io, json, os, secrets, time, urllib.request
+import asyncio, base64, csv, io, ipaddress, json, os, secrets, time, urllib.request
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -17,7 +17,7 @@ except ValueError:
     SCAN_HOURS = 24.0
 APP_USER = os.environ.get("APP_USERNAME") or "admin"
 APP_PASS = os.environ.get("APP_PASSWORD") or ""         # set it before putting the app on the internet
-CORS_ORIGINS = [o.strip() for o in (os.environ.get("CORS_ORIGINS") or "").split(",") if o.strip()]  # e.g. your AWS Amplify site URL
+CORS_ORIGINS = [o.strip() for o in (os.environ.get("CORS_ORIGINS") or "").split(",") if o.strip()]  # e.g. https://your-frontend.example
 MAX_DISCOVER = 100                                      # items created by one catalog discovery
 MAX_BRIEF_ROWS = 60                                     # items sent to the LLM in one brief
 DISCOVER_TIMEOUT = 90                                   # seconds; below the ~100 s limit of Cloudflare quick tunnels
@@ -32,9 +32,23 @@ nm = lambda e: e["name"][len(pp.PREFIX):]
 
 # ---------- input validation ----------
 def _http_url(v: str) -> str:
+    """Public http(s) URLs only: blocks credentials in the URL and private/loopback/
+    link-local (incl. cloud metadata 169.254.169.254) targets, so scan/discover
+    cannot be pointed at internal services (SSRF guard)."""
     u = urlparse(v.strip())
-    if u.scheme not in ("http", "https") or not u.netloc:
+    if u.scheme not in ("http", "https") or not u.hostname:
         raise ValueError("URL must start with http:// or https://")
+    if u.username or u.password:
+        raise ValueError("URL must not contain a username or password")
+    host = u.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("URL must be a public supplier page, not a local/internal address")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None  # a DNS name; Firecrawl resolves it, so only literal IPs can be checked here
+    if ip is not None and not ip.is_global:
+        raise ValueError("URL must be a public supplier page, not a private/internal address")
     return v.strip()
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -52,7 +66,7 @@ class BenchIn(BaseModel):
 class DelIn(BaseModel):
     name: Name
 class ScanIn(BaseModel):
-    name: str | None = None
+    name: Name | None = None
 class DiscIn(BaseModel):
     url: Url; pages: int = Field(3, ge=1, le=5)
 class Msg(BaseModel):
@@ -109,6 +123,32 @@ async def alert_check():
         app.state.alerted, app.state.alert_error = set(now_alerts), None   # only after success, so a failed send is retried next time
     except Exception as ex:
         app.state.alert_error = f"{type(ex).__name__}: {ex}"[:200]
+
+
+RATE_WINDOW = 60                                       # seconds
+RATE_LIMITS = {"costly": 30, "api": 300}               # requests per window per client address
+COSTLY_PATHS = {"/api/chat", "/api/scan", "/api/discover", "/api/brief", "/api/supplier-brief", "/api/test-alert"}
+HITS: dict = {}
+
+
+@app.middleware("http")
+async def rate_limit(request, call_next):
+    """Simple in-memory rate limit: tighter on endpoints that call paid APIs (OpenAI/Firecrawl).
+    Keyed on the direct client address (behind the Caddy proxy that is one shared bucket,
+    which still caps total paid-API use)."""
+    path = request.url.path
+    if path.startswith("/api/"):
+        bucket = "costly" if path in COSTLY_PATHS else "api"
+        key = (request.client.host if request.client else "?", bucket)
+        now = time.monotonic()
+        hits = [t for t in HITS.get(key, []) if now - t < RATE_WINDOW]
+        if len(hits) >= RATE_LIMITS[bucket]:
+            HITS[key] = hits
+            return JSONResponse({"detail": "Too many requests. Wait a minute and try again."},
+                                status_code=429, headers={"Retry-After": str(RATE_WINDOW)})
+        HITS[key] = hits + [now]
+        if len(HITS) > 10000: HITS.clear()
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -190,6 +230,7 @@ async def scan_names(only=None, time_limit=None):
         if time_limit and time.monotonic() - t0 > time_limit:
             out.append({"name": name, "ok": False, "error": "Skipped: time limit reached. Run Scan again to continue."}); continue
         try:
+            _http_url(m["url"] or "")  # re-check stored URLs too (items added before this guard existed)
             if m["url"] not in cache:
                 try: cache[m["url"]] = await asyncio.to_thread(pp.scrape_products, m["url"])
                 except Exception as ex: cache[m["url"]] = ex
@@ -294,6 +335,8 @@ async def discover(b: DiscIn):
     host, seen = host_of(b.url) or b.url, set()
     async with app.state.lock:
         for p in found:
+            try: _http_url(str(p.get("page") or ""))
+            except ValueError: continue  # never store a private/internal page a scan would later fetch
             pname = str(p["name"]).strip()
             name = f"{host} / {pname}"[:200]
             if name in seen: continue
@@ -311,7 +354,7 @@ async def brief():
     return {"brief": await asyncio.to_thread(pp.insight, rows)}
 
 @app.get("/api/supplier-brief")
-async def supplier_brief(supplier: str):
+async def supplier_brief(supplier: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]):
     async with app.state.lock:
         rows = llm_rows([view(e) for e in await app.state.st.items()], supplier)
     if not rows: raise HTTPException(404, f"No priced items for supplier {supplier}.")
@@ -343,6 +386,9 @@ OPENAI_TOOLS = [{"type": "function", "function": {"name": x["name"], "descriptio
 
 
 async def run_tool(name, a):
+    if not isinstance(a, dict) or not all(isinstance(a.get(k, ""), str) and len(a.get(k, "")) <= 200
+                                           for k in ("name", "supplier", "query")):
+        return {"error": "invalid tool arguments"}
     st = app.state.st
     if name == "scan_item":
         return await scan_names(a["name"])

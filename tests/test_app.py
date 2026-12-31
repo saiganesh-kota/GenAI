@@ -69,6 +69,12 @@ with TestClient(server.app, raise_server_exceptions=False) as c:
     bad = {"empty name": ("/api/items", {"name": "  ", "url": "https://a.example"}), "file url": ("/api/items", {"name": "a", "url": "file:///etc/passwd"}),
            "nan price": ("/api/price", {"name": "A4 paper (case)", "price": "NaN"}), "negative price": ("/api/price", {"name": "A4 paper (case)", "price": -1}),
            "zero benchmark": ("/api/benchmark", {"name": "A4 paper (case)", "price": 0}), "pages 99": ("/api/discover", {"url": "https://a.example", "pages": 99})}
+    ssrf = ["http://127.0.0.1:8000/admin", "http://169.254.169.254/latest/meta-data/", "http://10.0.0.5/",
+            "http://[::1]/", "https://localhost/x", "https://user:pass@a.example/"]
+    check("private/internal/credential URLs are rejected (SSRF guard)",
+          all(po("/api/items", {"name": "s", "url": u}).status_code == 422 for u in ssrf)
+          and po("/api/discover", {"url": "http://192.168.1.1/", "pages": 1}).status_code == 422)
+    check("oversized scan name is rejected", po("/api/scan", {"name": "x" * 201}).status_code == 422)
     codes = {k: po(*v).status_code for k, v in bad.items()}
     check("invalid input is rejected with 422", all(v == 422 for v in codes.values()), str(codes))
     check("unknown item -> 404 (log price, benchmark, scan)", (po("/api/price", {"name": "nope", "price": 1}).status_code, po("/api/benchmark", {"name": "nope", "price": 1}).status_code, po("/api/scan", {"name": "nope"}).status_code) == (404, 404, 404))
@@ -195,6 +201,17 @@ with TestClient(server.app, raise_server_exceptions=False) as c:
         MODE["v"] = m; r = c.post("/api/chat", json={"messages": [{"role": "user", "content": "hi"}]}, auth=AUTH)
         b = c.get("/api/brief", auth=AUTH).json()["brief"]
         check(f"real SDK, API says '{m}': chat explains it and the brief still returns a summary", r.status_code == 502 and frag in r.json()["detail"] and "AI brief unavailable" in b, r.text[:120])
+
+# ---- rate limiting ----
+import time as _time
+with TestClient(server.app, raise_server_exceptions=False) as c:
+    server.HITS[("testclient", "costly")] = [_time.monotonic()] * server.RATE_LIMITS["costly"]
+    r = c.post("/api/scan", json={}, auth=AUTH)
+    check("costly endpoints are rate limited (429 + Retry-After)",
+          r.status_code == 429 and r.headers.get("retry-after") == "60", r.text[:120])
+    server.HITS.clear()
+    check("rate limit clears after the window bucket is emptied",
+          c.get("/api/items", auth=AUTH).status_code == 200)
 
 # ---- config robustness ----
 import subprocess
